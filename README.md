@@ -1,8 +1,8 @@
 # Inference
- * Tested on our old gpu server `spkgou01`
+ * Tested on our old gpu server `spkgpu01`
 
 ## install: 
- * 1. install uv
+ * 1. install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
  * 2. `uv sync`
 
 ## infer based on config
