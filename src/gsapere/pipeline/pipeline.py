@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
+
+import gsaphub as gh
+import spacy
 
 from gsapere.pipeline.config import PipelineConfig
 from gsapere.pipeline.hgere_runner import HGERERunner
 from gsapere.pipeline.pruner_runner import PrunerRunner
+
+logger = logging.getLogger(__name__)
 
 
 class Pipeline:
@@ -29,6 +35,7 @@ class Pipeline:
         self._config = config
         self._pruner = PrunerRunner(config.pruner, config.label_sets[0])
         self._hgere = HGERERunner(config.hgere, config.label_sets)
+        self.nlp = spacy.blank("en")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "Pipeline":
@@ -81,6 +88,61 @@ class Pipeline:
         """
         results = self.process_documents([doc])
         return results[0]
+
+    def process_text_units(
+        self,
+        text_units: list[dict[str, Any]],
+        annotator: str = "gsap-ere",
+        show_progress: bool = False,
+        debug_break_on_first_rel: bool = False,
+        debug_log_rel_probs: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Process text units in gsaphub's annotation format.
+
+        Converts ``text_units`` to PLMarker-formatted documents via
+        ``gsaphub.load.text_units.plmarker`` (tokenising with ``self.nlp``),
+        runs them through :meth:`process_documents`, then converts the
+        predictions back to gsap's annotation format (spans/rels) via
+        ``gsaphub.extract.annotations.plmarker_doc``.
+
+        Args:
+            text_units: Text units, each with ``doc_id``, ``text``, ``begin``,
+                ``url_inception``, ``annotations``, and ``relations``.
+            annotator: Annotator name attached to the extracted spans/relations.
+            show_progress: Show tqdm progress bars.
+            debug_break_on_first_rel: Raise after the first predicted relation.
+            debug_log_rel_probs: Log top-5 relation probabilities for every span pair.
+
+        Returns:
+            ``(spans, rels)`` — flat lists of predicted entities and relations
+            across all documents (each entry carries its own ``doc_id``).
+            ``plmarker_doc`` is called once per document, so ``span["id"]``
+            and ``rel["subject_id"]``/``rel["object_id"]`` are only unique
+            *within* a ``doc_id`` (they restart at 0 for each document) —
+            resolve a relation's span via ``(doc_id, id)``, not ``id`` alone.
+        """
+        docs, errors = gh.load.text_units.plmarker(text_units, self.nlp)
+        if errors:
+            logger.warning(
+                "plmarker: %d text unit(s) failed tokenisation alignment: %s",
+                len(errors),
+                errors,
+            )
+        predicted_docs = self.process_documents(
+            docs,
+            show_progress=show_progress,
+            debug_break_on_first_rel=debug_break_on_first_rel,
+            debug_log_rel_probs=debug_log_rel_probs,
+        )
+        all_spans: list[dict[str, Any]] = []
+        all_rels: list[dict[str, Any]] = []
+        for doc in predicted_docs:
+            spans, rels = gh.extract.annotations.plmarker_doc(
+                doc, annotator=annotator, mode="predictions_ner"
+            )
+            all_spans.extend(spans)
+            all_rels.extend(rels)
+        return all_spans, all_rels
 
     def process_documents(
         self,

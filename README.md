@@ -248,6 +248,73 @@ hgere:
     value: 0.0125
 ```
 
+### Python API
+
+Load the pipeline once and reuse it across calls — both models stay resident in memory.
+
+```python
+from gsapere.pipeline.pipeline import Pipeline
+
+pipeline = Pipeline.from_preset("gsap-ere")   # or Pipeline.from_yaml("config.yaml")
+
+result = pipeline.process_document(doc)        # single PLMarker-formatted doc
+results = pipeline.process_documents(docs)     # batch of PLMarker-formatted docs
+```
+
+#### `process_text_units` — gsap annotation format in, gsap annotation format out
+
+If your data is in gsaphub's flat **text unit** format (as produced by inception exports)
+rather than pre-tokenized PLMarker documents, use `process_text_units` instead. It handles
+tokenization and the format conversion in both directions:
+
+```python
+from gsapere.pipeline.pipeline import Pipeline
+
+pipeline = Pipeline.from_preset("gsap-ere")
+
+text_units = [
+    {
+        "doc_id": "doc1",
+        "text": "We train BERT on the SQuAD dataset.",
+        "begin": 0,
+        "url_inception": None,
+        "annotations": [],
+        "relations": [],
+    },
+    # ... more text units, possibly spanning multiple doc_ids
+]
+
+spans, rels = pipeline.process_text_units(text_units)
+```
+
+Each text unit needs `doc_id`, `text`, `begin`, `url_inception`, `annotations`, and `relations`
+(the latter two are ignored for inference — only relevant when using gold-standard text units).
+
+What happens internally:
+
+1. `text_units` are tokenized with `pipeline.nlp` (a blank spaCy English pipeline) and converted
+   to PLMarker documents via `gsaphub.load.text_units.plmarker`.
+2. The resulting documents run through `process_documents` (pruner → HGERE).
+3. Predictions are converted back to gsap's annotation format via
+   `gsaphub.extract.annotations.plmarker_doc`.
+
+The return value is a flat `(spans, rels)` tuple — **not** grouped per document — since every
+span and relation already carries its own `doc_id`:
+
+```python
+spans  # [{"doc_id": "doc1", "id": 0, "label": "Method", "text": "BERT", ...}, ...]
+rels   # [{"doc_id": "doc1", "subject_id": 0, "object_id": 3, "relation_label": "used-for", ...}, ...]
+```
+
+`plmarker_doc` is called once per document, so `id` (on spans) and `subject_id`/`object_id`
+(on rels) are only unique **within a `doc_id`** — they restart at 0 for every document. To
+resolve a relation's subject/object span in the flattened output, key on `(doc_id, id)`, not
+`id` alone.
+
+Pass `annotator="my-model"` to `process_text_units` to override the default `"gsap-ere"` tag
+attached to predicted spans/relations. If any text unit fails tokenization alignment, a warning
+is logged and processing continues with the remaining documents.
+
 ---
 
 ## Docker API

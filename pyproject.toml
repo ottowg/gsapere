@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gsapere"
-version = "0.2.1"
+version = "0.2.3"
 description = "Entity and Relation Extraction on scientific text using HGERE with a span-pruning stage."
 readme = "README.md"
-requires-python = ">=3.9,<3.11"
+requires-python = ">=3.10,<3.11"
 authors = [{name = "Wolfgang Otto"}]
 license = {text = "MIT"}
 keywords = ["nlp", "information-extraction", "entity-recognition", "relation-extraction", "scientific-text"]
@@ -36,6 +36,7 @@ dependencies = [
     "pyyaml>=6.0",
     "requests>=2.32.0",
     "fastapi>=0.128.8",
+    "gsaphub>=0.3.5",
 ]
 
 [project.scripts]

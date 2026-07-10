@@ -217,13 +217,13 @@ def _patch_cli(mock_pipeline: MagicMock, mock_config: MagicMock | None = None):
     stack = ExitStack()
     stack.enter_context(
         patch(
-            "gsapere.commands.run_pipeline.PipelineConfig.from_yaml",
+            "gsapere.pipeline.config.PipelineConfig.from_yaml",
             return_value=mock_config,
         )
     )
     stack.enter_context(
         patch(
-            "gsapere.commands.run_pipeline.Pipeline",
+            "gsapere.pipeline.pipeline.Pipeline",
             return_value=mock_pipeline,
         )
     )
@@ -563,11 +563,11 @@ class TestCliMultiSeed:
 
         with (
             patch(
-                "gsapere.commands.run_pipeline.PipelineConfig.from_yaml",
+                "gsapere.pipeline.config.PipelineConfig.from_yaml",
                 return_value=mock_config,
             ),
             patch(
-                "gsapere.commands.run_pipeline.Pipeline",
+                "gsapere.pipeline.pipeline.Pipeline",
                 side_effect=capture_pipeline,
             ),
             patch.object(
