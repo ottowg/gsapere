@@ -280,7 +280,7 @@ class HGERERunner:
                 shuffle=False,
                 batch_by_size=False,
                 n_workers=cfg.n_workers,
-                pin_memory=True,
+                pin_memory=False,
             )
 
             infer_hgere(
@@ -404,7 +404,7 @@ class HGERERunner:
                 shuffle=False,
                 batch_by_size=False,
                 n_workers=cfg.n_workers,
-                pin_memory=True,
+                pin_memory=False,
             )
 
             label_metas = {

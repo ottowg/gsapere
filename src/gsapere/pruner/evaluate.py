@@ -163,7 +163,7 @@ def run_pruner_inference(
         batch_size=eval_batch_size,
         collate_fn=PrunerCollator(),
         num_workers=n_workers,
-        pin_memory=True,
+        pin_memory=False,
         persistent_workers=n_workers > 0,
         prefetch_factor=4 if n_workers > 0 else None,
     )
