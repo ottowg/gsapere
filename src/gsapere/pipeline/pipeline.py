@@ -122,6 +122,12 @@ class Pipeline:
             resolve a relation's span via ``(doc_id, id)``, not ``id`` alone.
         """
         docs, errors = gh.load.text_units.plmarker(text_units, self.nlp)
+        unique_doc_ids = {unit["doc_id"] for unit in text_units}
+        assert len(docs) == len(unique_doc_ids), (
+            f"gh.load.text_units.plmarker produced {len(docs)} doc(s) but "
+            f"text_units contain {len(unique_doc_ids)} unique doc_id(s): "
+            f"{sorted(unique_doc_ids)}"
+        )
         if errors:
             logger.warning(
                 "plmarker: %d text unit(s) failed tokenisation alignment: %s",
