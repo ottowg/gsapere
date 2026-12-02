@@ -492,9 +492,14 @@ uv run ruff check src/ tests/          # lint
 ## Building and publishing
 
 ```bash
-uv build                               # produces dist/ wheel + sdist
+bash publish.sh --dry-run              # build + checks only, no upload
 bash publish.sh                        # build + upload to PyPI (requires .pypi token file)
 ```
+
+`publish.sh` builds from a clean checkout of the committed `HEAD`, so uncommitted or untracked
+files never end up in the package. It refuses to run with uncommitted changes to tracked files,
+or when the version in `pyproject.toml` is already on PyPI. The token file `.pypi` must be
+gitignored.
 
 ---
 
