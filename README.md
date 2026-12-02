@@ -312,8 +312,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Clone the repository and install:
 
 ```bash
-git clone <repo-url>
-cd HGERE
+git clone https://github.com/ottowg/gsapere.git
+cd gsapere
 uv sync
 ```
 

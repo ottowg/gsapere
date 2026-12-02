@@ -39,6 +39,10 @@ dependencies = [
     "gsaphub>=0.3.5",
 ]
 
+[project.urls]
+Repository = "https://github.com/ottowg/gsapere"
+Issues = "https://github.com/ottowg/gsapere/issues"
+
 [project.scripts]
 plot-ner-candidates = "gsapere.commands.plot_ner_candidates_by_sent_len:main"
 infer-fixed-spans = "gsapere.commands.infer_fixed_spans:cli"
