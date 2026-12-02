@@ -17,7 +17,7 @@ error pointing at the current version.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Union
 
 
 from ..config import load_yaml_strict
@@ -39,7 +39,6 @@ class DatasetEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(description="Dataset identifier, e.g. 'scier', 'scinlp', 'gsap'.")
     label_set: str = Field(
         description="Key into the built-in label registry (e.g. 'scier')."
     )
@@ -49,29 +48,21 @@ class DatasetEntry(BaseModel):
     train_file: str = Field(
         default="train.json", description="Training split filename."
     )
-    dev_file: str = Field(default="dev.json", description="Dev split filename.")
-    test_file: str = Field(default="test.json", description="Test split filename.")
+    dev_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Dev split filename. If null, this dataset is excluded from dev evaluation."
+        ),
+    )
+    test_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Test split filename. If null, this dataset is excluded from test evaluation."
+        ),
+    )
     sampling_weight: float = Field(
         default=1.0,
         description="Relative sampling weight for this dataset (before temperature scaling).",
-    )
-
-
-class MultiDatasetConfig(BaseModel):
-    """Configuration for joint multi-dataset training with per-dataset heads."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    datasets: list[DatasetEntry] = Field(
-        description="List of datasets to train on jointly."
-    )
-    sampling_temperature: float = Field(
-        default=0.5,
-        description=(
-            "Temperature for dataset sampling probabilities. "
-            "p(d) proportional to n_d^temperature * sampling_weight. "
-            "0 = always pick the largest dataset; 1 = proportional to size."
-        ),
     )
 
 
@@ -97,6 +88,17 @@ class HGERETrainParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_deprecated_seed(cls, data: object) -> object:
+        if isinstance(data, dict) and "seed" in data:
+            raise ValueError(
+                "'train_params.seed' has been moved. "
+                "Use 'seeds' at the top level of the config instead "
+                "(e.g. seeds: 42  or  seeds: [42, 43, 44])."
+            )
+        return data
+
     # ── Data ────────────────────────────────────────────────────────────────
     train_file: str = Field(
         default="train.json",
@@ -111,7 +113,6 @@ class HGERETrainParams(BaseModel):
     )
 
     # ── Optimisation ────────────────────────────────────────────────────────
-    seed: int = Field(default=42, description="Random seed for reproducibility.")
     learning_rate: float = Field(description="Learning rate for BERT layers.")
     learning_rate_cls: float = Field(
         default=-1,
@@ -139,7 +140,7 @@ class HGERETrainParams(BaseModel):
     warmup_ratio: float = Field(
         default=0.1, description="Linear warmup ratio (used if warmup_steps=-1)."
     )
-    logging_steps: int = Field(default=5, description="Log every N update steps.")
+    logging_steps: int = Field(default=100, description="Log every N update steps.")
     save_steps: int = Field(
         default=1000, description="Save a checkpoint every N update steps."
     )
@@ -209,6 +210,17 @@ class HGERETrainParams(BaseModel):
     run_name: Optional[str] = Field(
         default=None, description="Weights & Biases run name."
     )
+    wandb_entity: Optional[str] = Field(
+        default=None,
+        description="Weights & Biases entity name to share across wandb users.",
+    )
+    wandb_group: Optional[str] = Field(
+        default=None,
+        description=(
+            "Weights & Biases group name. When training with multiple seeds, "
+            "automatically set to the base run_name so all seed runs are grouped together."
+        ),
+    )
     log_wandb: bool = Field(
         default=False, description="Whether to log training in W&B."
     )
@@ -216,8 +228,16 @@ class HGERETrainParams(BaseModel):
     # ── Data loading ─────────────────────────────────────────────────────────
     shuffle: bool = Field(default=False, description="Shuffle training data.")
     n_workers: int = Field(
-        default=32,
+        default=8,
         description="Number of DataLoader worker processes for data loading.",
+    )
+    persistent_workers: bool = Field(
+        default=False,
+        description=(
+            "Keep DataLoader worker processes alive between epochs. "
+            "Saves epoch-boundary overhead but workers retain their RSS indefinitely. "
+            "Leave False unless profiling shows epoch restarts are a bottleneck."
+        ),
     )
     pre_filter_params: Optional[PreFilterParams] = Field(
         default=None, description="Parameters for pre-filtering NER candidates."
@@ -315,6 +335,16 @@ class HGERETrainConfig(BaseModel):
         ),
     )
 
+    # ── Seeds ─────────────────────────────────────────────────────────────────
+    seeds: Union[int, list[int]] = Field(
+        default=42,
+        description=(
+            "Random seed(s) for reproducibility. Pass a single integer or a list. "
+            "When a list is given, training/inference runs once per seed and "
+            "'_seed<n>' is appended to model_dir, run_name, and output_dir."
+        ),
+    )
+
     # ── Shared inference fields ────────────────────────────────────────────────
     model_dir: str = Field(description="Directory where checkpoints will be written.")
     base_model_name_or_path: str = Field(
@@ -365,6 +395,17 @@ class HGERETrainConfig(BaseModel):
     rel_enc: str = Field(default="cat", description="Relation encoder type.")
     ent_dim: int = Field(default=200, description="Entity dimension.")
     rel_dim: int = Field(default=200, description="Relation dimension.")
+    head_hidden_dim: int | None = Field(
+        default=None,
+        description=(
+            "Hidden dimension for an optional FC projection layer inserted before each "
+            "per-dataset classification head (NER and RE). When set, each head becomes "
+            "FC(input_dim → head_hidden_dim) → GELU → Linear(head_hidden_dim → num_labels) "
+            "instead of a single linear layer. All heads' FC projections are initialized "
+            "identically so training starts from a symmetric point. Only applies in "
+            "multi-head mode."
+        ),
+    )
     rel_rank: int = Field(default=200, description="Rank for biaffine factorisation.")
     rel_factorize: bool = Field(
         default=False, description="Use biaffine relation factorisation."
@@ -422,13 +463,31 @@ class HGERETrainConfig(BaseModel):
 
     baseline: str = Field(default="firstorder", description="Baseline method.")
 
+    use_dataset_id_token_as_cls: bool = Field(
+        default=False,
+        description=(
+            "Replace the [CLS] token at position 0 with a dataset-specific token "
+            "(e.g. [SCIER], [SCINLP], [GSAP]). Special tokens are added to the tokenizer "
+            "at training time, initialized from the [CLS] embedding plus small Gaussian noise "
+            "(σ=0.02), and saved in model_dir. Requires multi-dataset mode (datasets list). "
+            "dataset_id is still propagated separately for head routing."
+        ),
+    )
+
     # ── Multi-dataset training ─────────────────────────────────────────────────
-    multi_dataset: Optional[MultiDatasetConfig] = Field(
+    datasets: Optional[list[DatasetEntry]] = Field(
         default=None,
         description=(
-            "Multi-dataset training configuration. When set, label_set and "
-            "ner_prediction_dir are not required (each dataset entry has its own). "
-            "Cannot be combined with label_set."
+            "List of datasets for joint multi-dataset training. When set, label_set "
+            "and ner_prediction_dir are not required. Cannot be combined with label_set."
+        ),
+    )
+    sampling_temperature: float = Field(
+        default=0.5,
+        description=(
+            "Temperature for dataset sampling probabilities (multi-dataset mode only). "
+            "p(d) proportional to n_d^temperature * sampling_weight. "
+            "0 = always pick the largest dataset; 1 = proportional to size."
         ),
     )
 
@@ -451,26 +510,26 @@ class HGERETrainConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_single_vs_multi_dataset(self) -> "HGERETrainConfig":
-        has_multi = self.multi_dataset is not None
+        has_multi = self.datasets is not None
         has_label_set = self.label_set is not None
         has_ner_dir = self.ner_prediction_dir is not None
 
         if has_multi and has_label_set:
             raise ValueError(
-                "Cannot set both 'label_set' and 'multi_dataset'. "
-                "Use 'label_set' for single-dataset mode or 'multi_dataset' for "
+                "Cannot set both 'label_set' and 'datasets'. "
+                "Use 'label_set' for single-dataset mode or 'datasets' for "
                 "joint multi-dataset training."
             )
         if not has_multi:
             if not has_label_set:
                 raise ValueError(
                     "Single-dataset mode requires 'label_set'. "
-                    "Provide 'label_set' or use 'multi_dataset' for multi-dataset training."
+                    "Provide 'label_set' or use 'datasets' for multi-dataset training."
                 )
             if not has_ner_dir:
                 raise ValueError(
                     "Single-dataset mode requires 'ner_prediction_dir'. "
-                    "Provide 'ner_prediction_dir' or use 'multi_dataset' for multi-dataset training."
+                    "Provide 'ner_prediction_dir' or use 'datasets' for multi-dataset training."
                 )
         return self
 
@@ -532,3 +591,9 @@ class HGERETrainConfig(BaseModel):
             return cls.model_validate(hgere_data)
 
         return cls.model_validate(data)
+
+
+# Force resolution of forward references (needed when from __future__ import annotations
+# is active and PreFilterParams is an Annotated type alias from another module).
+HGERETrainConfig.model_rebuild()
+HGERETrainParams.model_rebuild()

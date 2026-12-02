@@ -25,6 +25,10 @@ Supporting modules
     LinearMessegePasser – single linear message-passing step
 """
 
+from __future__ import annotations
+
+from typing import Optional
+
 from transformers import (
     AutoTokenizer,
     BertConfig,
@@ -48,7 +52,116 @@ from torch.nn import (
     GELU,
 )
 from torch.nn.utils.rnn import pad_sequence
-import pdb
+
+
+# ---------------------------------------------------------------------------
+# Per-dataset head builders (shared by both model classes)
+# ---------------------------------------------------------------------------
+
+
+def _build_ner_head(
+    ent_dim: int,
+    num_ner_labels: int,
+    ent_repr: str,
+    head_hidden_dim: Optional[int] = None,
+) -> Module:
+    """Build a single NER classification head."""
+    out_dim = head_hidden_dim if head_hidden_dim is not None else num_ner_labels
+    if ent_repr == "mix":
+        inner: Module = CatEncoder(input_dims=[ent_dim] * 2, output_dim=out_dim)
+    else:
+        inner = Linear(ent_dim, out_dim)
+    if head_hidden_dim is None:
+        return inner
+    return _HeadWithFC(inner, head_hidden_dim, num_ner_labels)
+
+
+def _build_rel_head(
+    rel_dim: int,
+    num_rel_labels: int,
+    head_hidden_dim: Optional[int] = None,
+) -> Module:
+    """Build a single relation classification head."""
+    if head_hidden_dim is None:
+        return Linear(rel_dim, num_rel_labels)
+    return _HeadWithFC(
+        Linear(rel_dim, head_hidden_dim), head_hidden_dim, num_rel_labels
+    )
+
+
+def _sync_head_fc_projections(
+    ner_heads: "nn.ModuleDict", rel_heads: "nn.ModuleDict"
+) -> None:
+    """Copy the first head's FC inner_proj weights to all other heads.
+
+    Ensures all per-dataset FC projection layers start from an identical
+    initialization so training only breaks symmetry via gradient signal.
+    Only called when head_hidden_dim is set (heads are _HeadWithFC instances).
+    """
+    for heads in (ner_heads, rel_heads):
+        keys = list(heads.keys())
+        if len(keys) < 2:
+            continue
+        ref_state = heads[keys[0]].inner_proj.state_dict()
+        for k in keys[1:]:
+            heads[k].inner_proj.load_state_dict(ref_state)
+
+
+def _apply_ner_head(
+    ner_cls: Module, sub_reprs: torch.Tensor, uni_obj_reprs: torch.Tensor, ent_repr: str
+) -> torch.Tensor:
+    """Call the NER head with the right inputs depending on ent_repr mode."""
+    if ent_repr == "mix":
+        return ner_cls(sub_reprs, uni_obj_reprs)
+    if ent_repr == "sub":
+        return ner_cls(sub_reprs)
+    if ent_repr == "obj":
+        return ner_cls(uni_obj_reprs)
+    raise ValueError(f"Unknown ent_repr: {ent_repr!r}")
+
+
+def _compute_re_loss(
+    re_prediction_scores: torch.Tensor,
+    rel_labels: torch.Tensor,
+    num_labels: int,
+    args: object,
+) -> torch.Tensor:
+    """Compute RE loss (focal or cross-entropy)."""
+    re_logits = re_prediction_scores.reshape(-1, num_labels)
+    re_targets = rel_labels.reshape(-1)
+    if getattr(args, "re_focal_loss", False):
+        gamma = getattr(args, "re_focal_gamma", 2.0)
+        mask = re_targets != -1
+        logits_m = re_logits[mask]
+        targets_m = re_targets[mask]
+        log_p = torch.nn.functional.log_softmax(logits_m, dim=-1)
+        p_t = log_p.exp().gather(1, targets_m.unsqueeze(1)).squeeze(1)
+        return (
+            -((1 - p_t) ** gamma) * log_p.gather(1, targets_m.unsqueeze(1)).squeeze(1)
+        ).mean()
+    return CrossEntropyLoss(ignore_index=-1)(re_logits, re_targets)
+
+
+def _compute_ner_loss(
+    ner_prediction_scores: torch.Tensor,
+    ner_labels: torch.Tensor,
+    num_ner_labels: int,
+    args: object,
+) -> torch.Tensor:
+    """Compute NER loss (focal or cross-entropy)."""
+    ner_logits = ner_prediction_scores.reshape(-1, num_ner_labels)
+    ner_targets = ner_labels.reshape(-1)
+    if getattr(args, "ner_focal_loss", False):
+        gamma = getattr(args, "ner_focal_gamma", 2.0)
+        mask = ner_targets != -1
+        logits_m = ner_logits[mask]
+        targets_m = ner_targets[mask]
+        log_p = torch.nn.functional.log_softmax(logits_m, dim=-1)
+        p_t = log_p.exp().gather(1, targets_m.unsqueeze(1)).squeeze(1)
+        return (
+            -((1 - p_t) ** gamma) * log_p.gather(1, targets_m.unsqueeze(1)).squeeze(1)
+        ).mean()
+    return CrossEntropyLoss(ignore_index=-1)(ner_logits, ner_targets)
 
 
 class BertForHyperGNN(BertPreTrainedModel):
@@ -120,19 +233,42 @@ class BertForHyperGNN(BertPreTrainedModel):
                 "                    {'tersib', 'tercop', 'tergp', 'tersibcop','tersibgp', 'tercopgp', 'tersibcopgp'}"
             )
             raise Exception()
-        # self.ner_cls = CatEncoder(input_dims=[ent_dim]*2, output_dim=self.num_ner_labels)
-        self.rel_cls = Linear(rel_dim, self.num_labels)
+        head_hidden_dim: Optional[int] = getattr(args, "head_hidden_dim", None)
 
-        if args.ent_repr == "mix":
-            self.ner_cls = CatEncoder(
-                input_dims=[ent_dim] * 2, output_dim=self.num_ner_labels
+        # Classification heads: single-head or per-dataset multi-head
+        dataset_heads_cfg = getattr(config, "dataset_heads", None)
+        if dataset_heads_cfg is not None:
+            # Multi-head mode: one NER head and one RE head per dataset
+            self._head_info: dict = dataset_heads_cfg
+            self.ner_heads = nn.ModuleDict(
+                {
+                    name: _build_ner_head(
+                        ent_dim, info["num_ner_labels"], args.ent_repr, head_hidden_dim
+                    )
+                    for name, info in dataset_heads_cfg.items()
+                }
+            )
+            self.rel_heads = nn.ModuleDict(
+                {
+                    name: _build_rel_head(
+                        rel_dim, info["num_rel_labels"], head_hidden_dim
+                    )
+                    for name, info in dataset_heads_cfg.items()
+                }
             )
         else:
-            self.ner_cls = Linear(ent_dim, self.num_ner_labels)
-
-        self.alpha = torch.tensor(
-            [config.alpha] + [1.0] * (self.num_labels - 1), dtype=torch.float32
-        )
+            # Single-head mode: unchanged behaviour
+            self._head_info = None
+            self.rel_cls = Linear(rel_dim, self.num_labels)
+            if args.ent_repr == "mix":
+                self.ner_cls = CatEncoder(
+                    input_dims=[ent_dim] * 2, output_dim=self.num_ner_labels
+                )
+            else:
+                self.ner_cls = Linear(ent_dim, self.num_ner_labels)
+            self.alpha = torch.tensor(
+                [config.alpha] + [1.0] * (self.num_labels - 1), dtype=torch.float32
+            )
 
         if self.args.layernorm_1st:
             self.sub_layernorm = (
@@ -146,6 +282,8 @@ class BertForHyperGNN(BertPreTrainedModel):
             )
 
         self.post_init()
+        if head_hidden_dim is not None and dataset_heads_cfg is not None:
+            _sync_head_fc_projections(self.ner_heads, self.rel_heads)
 
     def forward(
         self,
@@ -161,6 +299,7 @@ class BertForHyperGNN(BertPreTrainedModel):
         rel_labels=None,  # bsz * max_ent_num * max_ent_num
         ner_labels=None,  # bsz * max_ent_num
         ent_numbers=None,
+        dataset_id=None,  # str | None — selects per-dataset head in multi-head mode
         # sub_ner_labels=None,
     ):
         # token_type_ids is never provided by the data loader.
@@ -187,7 +326,8 @@ class BertForHyperGNN(BertPreTrainedModel):
             hidden_states
         )  # bs=4, 20 * seq_len * 4096  (20=bs*max_ent_num)
         seq_len = self.max_seq_length
-        max_ent_num = max(ent_numbers)
+        ent_numbers_list = ent_numbers.tolist()
+        max_ent_num = max(ent_numbers_list)
         # bsz = len(ent_numbers)
         tot_seq_len = input_ids.shape[-1]
 
@@ -199,12 +339,11 @@ class BertForHyperGNN(BertPreTrainedModel):
         ]  # n_ent x max_ent_num x dh
         obj_end_states = hidden_states[:, seq_len + ent_len :][:, :max_ent_num, :]
 
+        n_total_ents = sum(ent_numbers_list)
         sub_start_states = hidden_states[
-            torch.arange(sum(ent_numbers)), sub_positions[:, 0]
+            torch.arange(n_total_ents), sub_positions[:, 0]
         ]  # n_ent x dh
-        sub_end_states = hidden_states[
-            torch.arange(sum(ent_numbers)), sub_positions[:, 1]
-        ]
+        sub_end_states = hidden_states[torch.arange(n_total_ents), sub_positions[:, 1]]
 
         sub_reprs = self.sub_encoder(sub_start_states, sub_end_states)  # n_ent x de
         obj_reprs = self.obj_encoder(
@@ -214,24 +353,24 @@ class BertForHyperGNN(BertPreTrainedModel):
         rel_reprs = self.rel_encoder(
             sub_reprs.unsqueeze(-2).expand(obj_reprs.shape), obj_reprs
         )  # n_ent x max_ent_num x dr
-        rel_reprs_split = torch.split(rel_reprs, ent_numbers.tolist())
+        rel_reprs_split = torch.split(rel_reprs, ent_numbers_list)
         rel_reprs = pad_sequence(rel_reprs_split, batch_first=True, padding_value=0)  #
 
         obj_reprs_split = torch.split(
-            obj_reprs, ent_numbers.tolist()
+            obj_reprs, ent_numbers_list
         )  # split on dim0, (n_ent)
         obj_reprs = pad_sequence(
             obj_reprs_split, batch_first=True, padding_value=-1e4
         )  # n_ent x max_ent_num x max_ent_num x dh
         uni_obj_reprs = torch.max(obj_reprs, dim=1)[0]  # n_ent x max_ent_num x dh
 
-        sub_reprs_split = torch.split(sub_reprs, ent_numbers.tolist())
+        sub_reprs_split = torch.split(sub_reprs, ent_numbers_list)
         sub_reprs = pad_sequence(
             sub_reprs_split, batch_first=True, padding_value=0
         )  # n_ent x max_ent_num x de
 
-        mask1d = get_ent_mask1d(ent_numbers)
-        mask2d = get_ent_mask2d(ent_numbers)
+        mask1d = get_ent_mask1d(ent_numbers, max_num=max_ent_num)
+        mask2d = get_ent_mask2d(ent_numbers, max_num=max_ent_num)
         uni_obj_reprs *= mask1d.unsqueeze(-1)
         rel_reprs *= mask2d.unsqueeze(-1)
 
@@ -257,17 +396,22 @@ class BertForHyperGNN(BertPreTrainedModel):
         elif self.args.factor_type in {"sib", "cop", "gp", "sibcop", "sibgp", "copgp"}:
             rel_reprs = self.htnnlayer(rel_reprs, ent_numbers)
 
-        # ner_prediction_scores = self.ner_cls(sub_reprs, uni_obj_reprs)
-        re_prediction_scores = self.rel_cls(rel_reprs)
-
-        if self.args.ent_repr == "mix":
-            ner_prediction_scores = self.ner_cls(sub_reprs, uni_obj_reprs)
-        elif self.args.ent_repr == "sub":
-            ner_prediction_scores = self.ner_cls(sub_reprs)
-        elif self.args.ent_repr == "obj":
-            ner_prediction_scores = self.ner_cls(uni_obj_reprs)
+        # Head selection: multi-head routes by dataset_id, single-head uses cls attrs
+        if self._head_info is not None and dataset_id is not None:
+            ner_cls = self.ner_heads[dataset_id]
+            rel_cls = self.rel_heads[dataset_id]
+            num_labels = self._head_info[dataset_id]["num_rel_labels"]
+            num_ner_labels = self._head_info[dataset_id]["num_ner_labels"]
         else:
-            pdb.set_trace()
+            ner_cls = self.ner_cls
+            rel_cls = self.rel_cls
+            num_labels = self.num_labels
+            num_ner_labels = self.num_ner_labels
+
+        re_prediction_scores = rel_cls(rel_reprs)
+        ner_prediction_scores = _apply_ner_head(
+            ner_cls, sub_reprs, uni_obj_reprs, self.args.ent_repr
+        )
 
         outputs = (
             re_prediction_scores,
@@ -278,46 +422,120 @@ class BertForHyperGNN(BertPreTrainedModel):
         re_prediction_scores = re_prediction_scores.float()
 
         if rel_labels is not None:
-            re_logits = re_prediction_scores.reshape(-1, self.num_labels)
-            re_targets = rel_labels.reshape(-1)
-            if getattr(self.args, "re_focal_loss", False):
-                gamma = getattr(self.args, "re_focal_gamma", 2.0)
-                mask = re_targets != -1
-                logits_m = re_logits[mask]
-                targets_m = re_targets[mask]
-                log_p = torch.nn.functional.log_softmax(logits_m, dim=-1)
-                p_t = log_p.exp().gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                re_loss = (
-                    -((1 - p_t) ** gamma)
-                    * log_p.gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                ).mean()
-            else:
-                re_loss = CrossEntropyLoss(ignore_index=-1)(re_logits, re_targets)
-
-            ner_logits = ner_prediction_scores.reshape(-1, self.num_ner_labels)
-            ner_targets = ner_labels.reshape(-1)
-            if getattr(self.args, "ner_focal_loss", False):
-                gamma = getattr(self.args, "ner_focal_gamma", 2.0)
-                mask = ner_targets != -1
-                logits_m = ner_logits[mask]
-                targets_m = ner_targets[mask]
-                log_p = torch.nn.functional.log_softmax(logits_m, dim=-1)
-                p_t = log_p.exp().gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                ner_loss = (
-                    -((1 - p_t) ** gamma)
-                    * log_p.gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                ).mean()
-            else:
-                ner_loss = CrossEntropyLoss(ignore_index=-1)(ner_logits, ner_targets)
-            # else:
-            #     ner_labels_exp = ner_labels.unsqueeze(0).repeat(bsz,1)
-            #     ner_loss = loss_fct_ner(ner_prediction_scores.view(-1, self.num_ner_labels), ner_labels_exp.view(-1))
-
+            re_loss = _compute_re_loss(
+                re_prediction_scores, rel_labels, num_labels, self.args
+            )
+            ner_loss = _compute_ner_loss(
+                ner_prediction_scores, ner_labels, num_ner_labels, self.args
+            )
             loss = re_loss + ner_loss
-
             outputs = (loss, re_loss, ner_loss) + outputs
 
         return outputs
+
+    def forward_all_heads(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        sub_positions=None,
+        ent_numbers=None,
+        **kwargs,
+    ) -> dict[str, tuple]:
+        """Run encoder+HyperGNN once and apply every head.
+
+        Returns ``{dataset_id: (re_logits, ner_logits)}`` for all heads.
+        Only valid for multi-head checkpoints (``dataset_heads`` in config).
+        """
+        if self._head_info is None:
+            raise RuntimeError("forward_all_heads requires a multi-head model.")
+
+        ids = input_ids if input_ids is not None else kwargs.get("inputs_embeds")
+        token_type_ids = torch.zeros(ids.shape[:2], dtype=torch.long, device=ids.device)
+
+        outputs = self.bert(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            token_type_ids=token_type_ids,
+            position_ids=position_ids,
+        )
+        hidden_states = self.dropout(outputs[0])
+
+        seq_len = self.max_seq_length
+        ent_numbers_list = ent_numbers.tolist()
+        max_ent_num = max(ent_numbers_list)
+        tot_seq_len = input_ids.shape[-1]
+        ent_len = (tot_seq_len - seq_len) // 2
+
+        obj_start_states = hidden_states[:, seq_len : seq_len + ent_len][
+            :, :max_ent_num, :
+        ]
+        obj_end_states = hidden_states[:, seq_len + ent_len :][:, :max_ent_num, :]
+        n_total_ents = sum(ent_numbers_list)
+        sub_start_states = hidden_states[
+            torch.arange(n_total_ents), sub_positions[:, 0]
+        ]
+        sub_end_states = hidden_states[torch.arange(n_total_ents), sub_positions[:, 1]]
+
+        sub_reprs = self.sub_encoder(sub_start_states, sub_end_states)
+        obj_reprs = self.obj_encoder(obj_start_states, obj_end_states)
+        rel_reprs = self.rel_encoder(
+            sub_reprs.unsqueeze(-2).expand(obj_reprs.shape), obj_reprs
+        )
+
+        ent_numbers_list = ent_numbers.tolist()
+        rel_reprs = pad_sequence(
+            torch.split(rel_reprs, ent_numbers_list),
+            batch_first=True,
+            padding_value=0,
+        )
+        obj_reprs = pad_sequence(
+            torch.split(obj_reprs, ent_numbers_list),
+            batch_first=True,
+            padding_value=-1e4,
+        )
+        uni_obj_reprs = torch.max(obj_reprs, dim=1)[0]
+        sub_reprs = pad_sequence(
+            torch.split(sub_reprs, ent_numbers_list),
+            batch_first=True,
+            padding_value=0,
+        )
+
+        mask1d = get_ent_mask1d(ent_numbers, max_num=max_ent_num)
+        mask2d = get_ent_mask2d(ent_numbers, max_num=max_ent_num)
+        uni_obj_reprs *= mask1d.unsqueeze(-1)
+        rel_reprs *= mask2d.unsqueeze(-1)
+
+        if self.args.layernorm_1st:
+            sub_reprs = self.sub_layernorm(sub_reprs)
+            uni_obj_reprs = self.obj_layernorm(uni_obj_reprs)
+            rel_reprs = self.rel_layernorm(rel_reprs)
+
+        if self.args.factor_type in {
+            "ternary",
+            "tersib",
+            "tercop",
+            "tergp",
+            "tersibcop",
+            "tersibgp",
+            "tercopgp",
+            "tersibcopgp",
+        }:
+            sub_reprs, uni_obj_reprs, rel_reprs = self.htnnlayer(
+                sub_reprs, uni_obj_reprs, rel_reprs, ent_numbers
+            )
+        elif self.args.factor_type in {"sib", "cop", "gp", "sibcop", "sibgp", "copgp"}:
+            rel_reprs = self.htnnlayer(rel_reprs, ent_numbers)
+
+        return {
+            ds_id: (
+                self.rel_heads[ds_id](rel_reprs).float(),
+                _apply_ner_head(
+                    self.ner_heads[ds_id], sub_reprs, uni_obj_reprs, self.args.ent_repr
+                ).float(),
+            )
+            for ds_id in self._head_info
+        }
 
 
 class ModernBertForHyperGNN(ModernBertPreTrainedModel):
@@ -428,18 +646,40 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
             print(f"No valid factor_type specified: {self.args.factor_type}")
             raise Exception()
 
-        self.rel_cls = Linear(rel_dim, self.num_labels)
+        head_hidden_dim: Optional[int] = getattr(args, "head_hidden_dim", None)
 
-        if args.ent_repr == "mix":
-            self.ner_cls = CatEncoder(
-                input_dims=[ent_dim] * 2, output_dim=self.num_ner_labels
+        # Classification heads: single-head or per-dataset multi-head
+        dataset_heads_cfg = getattr(config, "dataset_heads", None)
+        if dataset_heads_cfg is not None:
+            self._head_info: dict = dataset_heads_cfg
+            self.ner_heads = nn.ModuleDict(
+                {
+                    name: _build_ner_head(
+                        ent_dim, info["num_ner_labels"], args.ent_repr, head_hidden_dim
+                    )
+                    for name, info in dataset_heads_cfg.items()
+                }
+            )
+            self.rel_heads = nn.ModuleDict(
+                {
+                    name: _build_rel_head(
+                        rel_dim, info["num_rel_labels"], head_hidden_dim
+                    )
+                    for name, info in dataset_heads_cfg.items()
+                }
             )
         else:
-            self.ner_cls = Linear(ent_dim, self.num_ner_labels)
-
-        self.alpha = torch.tensor(
-            [config.alpha] + [1.0] * (self.num_labels - 1), dtype=torch.float32
-        )
+            self._head_info = None
+            self.rel_cls = Linear(rel_dim, self.num_labels)
+            if args.ent_repr == "mix":
+                self.ner_cls = CatEncoder(
+                    input_dims=[ent_dim] * 2, output_dim=self.num_ner_labels
+                )
+            else:
+                self.ner_cls = Linear(ent_dim, self.num_ner_labels)
+            self.alpha = torch.tensor(
+                [config.alpha] + [1.0] * (self.num_labels - 1), dtype=torch.float32
+            )
 
         if self.args.layernorm_1st:
             self.sub_layernorm = (
@@ -453,6 +693,8 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
             )
 
         self.post_init()
+        if head_hidden_dim is not None and dataset_heads_cfg is not None:
+            _sync_head_fc_projections(self.ner_heads, self.rel_heads)
 
     def forward(
         self,
@@ -467,6 +709,7 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
         rel_labels=None,
         ner_labels=None,
         ent_numbers=None,
+        dataset_id=None,  # str | None — selects per-dataset head in multi-head mode
     ):
         outputs = self.bert(
             input_ids=input_ids,
@@ -478,7 +721,8 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
         hidden_states = outputs[0]
         hidden_states = self.dropout(hidden_states)
         seq_len = self.max_seq_length
-        max_ent_num = max(ent_numbers)
+        ent_numbers_list = ent_numbers.tolist()
+        max_ent_num = max(ent_numbers_list)
         tot_seq_len = input_ids.shape[-1]
 
         ent_len = (tot_seq_len - seq_len) // 2
@@ -487,12 +731,11 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
         ]
         obj_end_states = hidden_states[:, seq_len + ent_len :][:, :max_ent_num, :]
 
+        n_total_ents = sum(ent_numbers_list)
         sub_start_states = hidden_states[
-            torch.arange(sum(ent_numbers)), sub_positions[:, 0]
+            torch.arange(n_total_ents), sub_positions[:, 0]
         ]
-        sub_end_states = hidden_states[
-            torch.arange(sum(ent_numbers)), sub_positions[:, 1]
-        ]
+        sub_end_states = hidden_states[torch.arange(n_total_ents), sub_positions[:, 1]]
 
         sub_reprs = self.sub_encoder(sub_start_states, sub_end_states)
         obj_reprs = self.obj_encoder(obj_start_states, obj_end_states)
@@ -500,18 +743,18 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
         rel_reprs = self.rel_encoder(
             sub_reprs.unsqueeze(-2).expand(obj_reprs.shape), obj_reprs
         )
-        rel_reprs_split = torch.split(rel_reprs, ent_numbers.tolist())
+        rel_reprs_split = torch.split(rel_reprs, ent_numbers_list)
         rel_reprs = pad_sequence(rel_reprs_split, batch_first=True, padding_value=0)
 
-        obj_reprs_split = torch.split(obj_reprs, ent_numbers.tolist())
+        obj_reprs_split = torch.split(obj_reprs, ent_numbers_list)
         obj_reprs = pad_sequence(obj_reprs_split, batch_first=True, padding_value=-1e4)
         uni_obj_reprs = torch.max(obj_reprs, dim=1)[0]
 
-        sub_reprs_split = torch.split(sub_reprs, ent_numbers.tolist())
+        sub_reprs_split = torch.split(sub_reprs, ent_numbers_list)
         sub_reprs = pad_sequence(sub_reprs_split, batch_first=True, padding_value=0)
 
-        mask1d = get_ent_mask1d(ent_numbers)
-        mask2d = get_ent_mask2d(ent_numbers)
+        mask1d = get_ent_mask1d(ent_numbers, max_num=max_ent_num)
+        mask2d = get_ent_mask2d(ent_numbers, max_num=max_ent_num)
         uni_obj_reprs *= mask1d.unsqueeze(-1)
         rel_reprs *= mask2d.unsqueeze(-1)
 
@@ -536,16 +779,22 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
         elif self.args.factor_type in {"sib", "cop", "gp", "sibcop", "sibgp", "copgp"}:
             rel_reprs = self.htnnlayer(rel_reprs, ent_numbers)
 
-        re_prediction_scores = self.rel_cls(rel_reprs)
-
-        if self.args.ent_repr == "mix":
-            ner_prediction_scores = self.ner_cls(sub_reprs, uni_obj_reprs)
-        elif self.args.ent_repr == "sub":
-            ner_prediction_scores = self.ner_cls(sub_reprs)
-        elif self.args.ent_repr == "obj":
-            ner_prediction_scores = self.ner_cls(uni_obj_reprs)
+        # Head selection: multi-head routes by dataset_id, single-head uses cls attrs
+        if self._head_info is not None and dataset_id is not None:
+            ner_cls = self.ner_heads[dataset_id]
+            rel_cls = self.rel_heads[dataset_id]
+            num_labels = self._head_info[dataset_id]["num_rel_labels"]
+            num_ner_labels = self._head_info[dataset_id]["num_ner_labels"]
         else:
-            pdb.set_trace()
+            ner_cls = self.ner_cls
+            rel_cls = self.rel_cls
+            num_labels = self.num_labels
+            num_ner_labels = self.num_ner_labels
+
+        re_prediction_scores = rel_cls(rel_reprs)
+        ner_prediction_scores = _apply_ner_head(
+            ner_cls, sub_reprs, uni_obj_reprs, self.args.ent_repr
+        )
 
         outputs = (re_prediction_scores, ner_prediction_scores)
 
@@ -553,42 +802,116 @@ class ModernBertForHyperGNN(ModernBertPreTrainedModel):
         re_prediction_scores = re_prediction_scores.float()
 
         if rel_labels is not None:
-            re_logits = re_prediction_scores.reshape(-1, self.num_labels)
-            re_targets = rel_labels.reshape(-1)
-            if getattr(self.args, "re_focal_loss", False):
-                gamma = getattr(self.args, "re_focal_gamma", 2.0)
-                mask = re_targets != -1
-                logits_m = re_logits[mask]
-                targets_m = re_targets[mask]
-                log_p = torch.nn.functional.log_softmax(logits_m, dim=-1)
-                p_t = log_p.exp().gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                re_loss = (
-                    -((1 - p_t) ** gamma)
-                    * log_p.gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                ).mean()
-            else:
-                re_loss = CrossEntropyLoss(ignore_index=-1)(re_logits, re_targets)
-
-            ner_logits = ner_prediction_scores.reshape(-1, self.num_ner_labels)
-            ner_targets = ner_labels.reshape(-1)
-            if getattr(self.args, "ner_focal_loss", False):
-                gamma = getattr(self.args, "ner_focal_gamma", 2.0)
-                mask = ner_targets != -1
-                logits_m = ner_logits[mask]
-                targets_m = ner_targets[mask]
-                log_p = torch.nn.functional.log_softmax(logits_m, dim=-1)
-                p_t = log_p.exp().gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                ner_loss = (
-                    -((1 - p_t) ** gamma)
-                    * log_p.gather(1, targets_m.unsqueeze(1)).squeeze(1)
-                ).mean()
-            else:
-                ner_loss = CrossEntropyLoss(ignore_index=-1)(ner_logits, ner_targets)
-
+            re_loss = _compute_re_loss(
+                re_prediction_scores, rel_labels, num_labels, self.args
+            )
+            ner_loss = _compute_ner_loss(
+                ner_prediction_scores, ner_labels, num_ner_labels, self.args
+            )
             loss = re_loss + ner_loss
             outputs = (loss, re_loss, ner_loss) + outputs
 
         return outputs
+
+    def forward_all_heads(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        sub_positions=None,
+        ent_numbers=None,
+        **kwargs,
+    ) -> dict[str, tuple]:
+        """Run encoder+HyperGNN once and apply every head.
+
+        Returns ``{dataset_id: (re_logits, ner_logits)}`` for all heads.
+        Only valid for multi-head checkpoints (``dataset_heads`` in config).
+        """
+        if self._head_info is None:
+            raise RuntimeError("forward_all_heads requires a multi-head model.")
+
+        outputs = self.bert(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+        )
+        hidden_states = self.dropout(outputs[0])
+
+        seq_len = self.max_seq_length
+        ent_numbers_list = ent_numbers.tolist()
+        max_ent_num = max(ent_numbers_list)
+        tot_seq_len = input_ids.shape[-1]
+        ent_len = (tot_seq_len - seq_len) // 2
+
+        obj_start_states = hidden_states[:, seq_len : seq_len + ent_len][
+            :, :max_ent_num, :
+        ]
+        obj_end_states = hidden_states[:, seq_len + ent_len :][:, :max_ent_num, :]
+        n_total_ents = sum(ent_numbers_list)
+        sub_start_states = hidden_states[
+            torch.arange(n_total_ents), sub_positions[:, 0]
+        ]
+        sub_end_states = hidden_states[torch.arange(n_total_ents), sub_positions[:, 1]]
+
+        sub_reprs = self.sub_encoder(sub_start_states, sub_end_states)
+        obj_reprs = self.obj_encoder(obj_start_states, obj_end_states)
+        rel_reprs = self.rel_encoder(
+            sub_reprs.unsqueeze(-2).expand(obj_reprs.shape), obj_reprs
+        )
+
+        ent_numbers_list = ent_numbers.tolist()
+        rel_reprs = pad_sequence(
+            torch.split(rel_reprs, ent_numbers_list),
+            batch_first=True,
+            padding_value=0,
+        )
+        obj_reprs = pad_sequence(
+            torch.split(obj_reprs, ent_numbers_list),
+            batch_first=True,
+            padding_value=-1e4,
+        )
+        uni_obj_reprs = torch.max(obj_reprs, dim=1)[0]
+        sub_reprs = pad_sequence(
+            torch.split(sub_reprs, ent_numbers_list),
+            batch_first=True,
+            padding_value=0,
+        )
+
+        mask1d = get_ent_mask1d(ent_numbers, max_num=max_ent_num)
+        mask2d = get_ent_mask2d(ent_numbers, max_num=max_ent_num)
+        uni_obj_reprs *= mask1d.unsqueeze(-1)
+        rel_reprs *= mask2d.unsqueeze(-1)
+
+        if self.args.layernorm_1st:
+            sub_reprs = self.sub_layernorm(sub_reprs)
+            uni_obj_reprs = self.obj_layernorm(uni_obj_reprs)
+            rel_reprs = self.rel_layernorm(rel_reprs)
+
+        if self.args.factor_type in {
+            "ternary",
+            "tersib",
+            "tercop",
+            "tergp",
+            "tersibcop",
+            "tersibgp",
+            "tercopgp",
+            "tersibcopgp",
+        }:
+            sub_reprs, uni_obj_reprs, rel_reprs = self.htnnlayer(
+                sub_reprs, uni_obj_reprs, rel_reprs, ent_numbers
+            )
+        elif self.args.factor_type in {"sib", "cop", "gp", "sibcop", "sibgp", "copgp"}:
+            rel_reprs = self.htnnlayer(rel_reprs, ent_numbers)
+
+        return {
+            ds_id: (
+                self.rel_heads[ds_id](rel_reprs).float(),
+                _apply_ner_head(
+                    self.ner_heads[ds_id], sub_reprs, uni_obj_reprs, self.args.ent_repr
+                ).float(),
+            )
+            for ds_id in self._head_info
+        }
 
 
 def get_ent_mask1d(n_ents, max_num=None):
@@ -596,32 +919,26 @@ def get_ent_mask1d(n_ents, max_num=None):
     n_ents: shape (b,), gold ent number.
     """
     if max_num is None:
-        max_num = max(n_ents)
+        max_num = n_ents.max().item()
     bs = len(n_ents)
-    mask = torch.arange(max_num, device=n_ents.device).unsqueeze(0).repeat(bs, 1)
+    mask = torch.arange(max_num, device=n_ents.device).unsqueeze(0).expand(bs, -1)
     mask = mask < n_ents.reshape(bs, 1)
     return mask
 
 
-def get_ent_mask2d(n_ents):
+def get_ent_mask2d(n_ents, max_num=None):
     """
     n_ents: shape (bs,), ent number.
     return b x max_n_ent x max_n_ent
     """
-    max_num = max(n_ents)
-
     if isinstance(n_ents, list):
         n_ents = torch.tensor(n_ents)
-    n_ents = n_ents.reshape(-1, 1)
-    bs = n_ents.shape[0]
-    mask0 = (
-        torch.arange(max_num, device=n_ents.device).unsqueeze(0).repeat(bs, 1)
+    if max_num is None:
+        max_num = n_ents.max().item()
+    valid = torch.arange(max_num, device=n_ents.device).unsqueeze(0) < n_ents.view(
+        -1, 1
     )  # bs x max_num
-    mask1 = mask0.unsqueeze(-1).repeat(1, 1, max_num)  # bs x max_num x max_num
-    mask2 = mask0.unsqueeze(-2).repeat(1, max_num, 1)
-    mask3 = n_ents.unsqueeze(-1).repeat(1, max_num, max_num)  # bs x max_num x max_num
-    mask = (mask1 < mask3) * (mask2 < mask3)
-    return mask
+    return valid.unsqueeze(2) & valid.unsqueeze(1)  # bs x max_num x max_num
 
 
 def get_ent_mask3d(n_ents):
@@ -652,6 +969,25 @@ class CatEncoder(Module):
         if self.proj:
             repr = self.projection(repr)
         return repr
+
+
+class _HeadWithFC(Module):
+    """Classification head with a dataset-specific FC projection before the output linear.
+
+    Structure: inner_proj(*args) → GELU → Linear(hidden_dim, num_labels)
+
+    ``inner_proj`` may accept multiple positional tensors (e.g. a CatEncoder for
+    the mix ent_repr mode that takes sub and obj representations separately).
+    """
+
+    def __init__(self, inner_proj: Module, hidden_dim: int, num_labels: int) -> None:
+        super().__init__()
+        self.inner_proj = inner_proj
+        self.act = GELU()
+        self.out = Linear(hidden_dim, num_labels)
+
+    def forward(self, *args: torch.Tensor) -> torch.Tensor:
+        return self.out(self.act(self.inner_proj(*args)))
 
 
 class HyperGNNBinaryGraph(Module):

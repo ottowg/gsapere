@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import timeit
 from collections import defaultdict
@@ -50,7 +52,7 @@ def _run_pruner_batch_loop(
 
         batch = tuple(t.to(args.device) for t in batch[:6])
 
-        with torch.no_grad():
+        with torch.inference_mode():
             inputs = {
                 "input_ids": batch[0],
                 "attention_mask": batch[1],
@@ -112,15 +114,17 @@ def run_pruner_inference(
     args: object,
     model: object,
     tokenizer: object,
-    file_path: str,
+    file_path: str | None = None,
     disable_progress: bool = True,
+    docs: list[dict] | None = None,
 ) -> dict[tuple[int, int], list[tuple[int, int, float, str]]]:
     """Run pruner inference and return the span candidate pool per sentence.
 
     This is a lean version of evaluate() without metric computation.
-    Returns a dict mapping (line_idx, sent_idx) to a list of non-overlapping
-    candidate spans: [(start, end, prob, gold_label), ...], sorted by descending
-    probability (top-K decoder already applied).
+    Returns a dict mapping (line_idx, sent_idx) to a list of candidate spans
+    (possibly overlapping/nested): [(start, end, prob, gold_label), ...],
+    sorted by descending probability (top-K decoder already applied). This is
+    the same pool that ``evaluate()`` writes to ``ent_pred_*_overlap.json``.
 
     Args:
         args: Namespace with pruner inference params (device, model_type,
@@ -129,13 +133,15 @@ def run_pruner_inference(
             n_gpu).
         model: Loaded BertForSpanMarkerNerPruner in eval mode.
         tokenizer: Matching tokenizer.
-        file_path: Path to JSONL input file.
+        file_path: Path to JSONL input file. Mutually exclusive with ``docs``.
+        docs: Pre-parsed list of document dicts. When provided, no file I/O
+            occurs; ``file_path`` is ignored.
 
     Returns:
         Dict mapping (line_idx, sent_idx) -> list of (start, end, prob, gold_label).
     """
     eval_dataset = PrunerDataset(
-        file_path=file_path,
+        file_path=file_path if docs is None else None,
         tokenizer=tokenizer,
         max_seq_length=args.max_seq_length,
         max_pair_length=args.max_pair_length,
@@ -145,17 +151,22 @@ def run_pruner_inference(
         evaluate=True,
         nocross=getattr(args, "nocross", False),
         rulebased_pruner_file=getattr(args, "rulebased_pruner_file", None),
+        in_memory_docs=docs,
     )
 
     goldspan2label = _span2label(set(eval_dataset.ner_golden_labels))
     eval_sampler = SequentialSampler(eval_dataset)
     eval_batch_size = args.per_gpu_eval_batch_size * max(1, getattr(args, "n_gpu", 1))
+    n_workers = 4
     eval_dataloader = DataLoader(
         eval_dataset,
         sampler=eval_sampler,
         batch_size=eval_batch_size,
         collate_fn=PrunerCollator(),
-        num_workers=4,
+        num_workers=n_workers,
+        pin_memory=True,
+        persistent_workers=n_workers > 0,
+        prefetch_factor=4 if n_workers > 0 else None,
     )
 
     topk_infos = (
@@ -174,19 +185,36 @@ def run_pruner_inference(
         disable_progress=disable_progress,
     )
 
-    # Apply non-overlapping filter (same as postprocess_predictions but without metrics)
-    predict_ners: dict = defaultdict(list)
+    # By default overlapping/nested spans are kept: the pruner is a candidate
+    # generator. With ``remove_overlaps`` a label-agnostic greedy filter is
+    # applied instead (never the gold-label-aware one from
+    # postprocess_predictions, which would leak gold annotations).
+    remove_overlaps = getattr(args, "remove_overlaps", False)
+    predict_ners: dict = {}
     for sentence_id, sentence_spans in sentences_predictions.items():
-        sentence_spans.sort(key=lambda x: -x[2])
-        non_overlapping: list = []
-        for start, end, prob, label_gold in sentence_spans:
-            if not _overlapping_span_exist(
-                start, end, label_gold, non_overlapping, force_same_label=True
-            ):
-                non_overlapping.append((start, end, prob, label_gold))
-                predict_ners[sentence_id].append((start, end, prob, label_gold))
+        spans = sorted(sentence_spans, key=lambda x: -x[2])
+        if remove_overlaps:
+            spans = remove_overlapping_spans(spans)
+        predict_ners[sentence_id] = spans
 
-    return dict(predict_ners)
+    return predict_ners
+
+
+def remove_overlapping_spans(
+    spans: list[tuple[int, int, float, str]],
+) -> list[tuple[int, int, float, str]]:
+    """Greedy, label-agnostic non-overlap filter.
+
+    Visits spans by descending score and keeps a span only if it does not
+    overlap any already kept span. The label field is deliberately ignored so
+    that gold annotations in the input cannot influence which spans survive.
+    """
+    kept: list[tuple[int, int, float, str]] = []
+    for span in sorted(spans, key=lambda x: -x[2]):
+        start, end = span[0], span[1]
+        if not any(_is_overlapping_span(start, end, s, e) for s, e, *_ in kept):
+            kept.append(span)
+    return kept
 
 
 def evaluate(

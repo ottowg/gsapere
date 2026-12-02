@@ -66,6 +66,10 @@ class RelationDataset(DocumentDataset):
         self.local_rank = params.local_rank
         self.split = params.split
         self.use_gold_ner = params.use_gold_ner
+        self.dataset_id = params.dataset_id
+        # Pre-resolved [unusedX] token ID to substitute at position 0 instead of [CLS].
+        # None means no substitution (standard behaviour).
+        self._dataset_cls_token_id = params.dataset_cls_token_id
 
         self.ner_label_list: list[str] = labels.ner
         self.sym_labels: list[str] = labels.rel.symmetric(only_nil=self.no_sym)
@@ -319,10 +323,17 @@ class RelationDataset(DocumentDataset):
                         entity_labels_gold=entity_labels_gold,
                     )
 
+                    _ids = np.array(
+                        self.tokenizer.convert_tokens_to_ids(subject_marked_tokens),
+                        dtype=np.int32,
+                    )
+                    if self._dataset_cls_token_id is not None:
+                        _ids[0] = self._dataset_cls_token_id
+
                     subject_candidates.append(
                         SentenceSubjectCandidate(
                             index=(doc_idx, sentence_idx),
-                            subject_marked_tokens=subject_marked_tokens,
+                            input_ids=_ids,
                             subject=SubjectInfo(
                                 token_span=(subj_begin, subj_end, subj_label),
                                 subtoken_pos=(subj_begin_sent, subj_end_sent),
@@ -817,9 +828,7 @@ class RelationDataset(DocumentDataset):
         subject_token_spans: list[tuple[int, int, str]] = []
 
         for entry in sent.subject_candidates:
-            input_ids = self.tokenizer.convert_tokens_to_ids(
-                entry.subject_marked_tokens
-            )
+            input_ids = entry.input_ids.tolist()
             input_seq_len = len(input_ids)
             input_ids += [self.tokenizer.pad_token_id] * (
                 self.max_seq_length - input_seq_len
@@ -879,7 +888,7 @@ class RelationDataset(DocumentDataset):
             rel_labels_t = torch.tensor(rel_labels_list, dtype=torch.int64)
             ner_labels_t = torch.tensor(sent.ner_labels, dtype=torch.int64)
 
-        return dict(
+        item = dict(
             indices=sent.index,
             input_ids=input_ids_t,
             attention_mask=attention_mask_t,
@@ -892,6 +901,9 @@ class RelationDataset(DocumentDataset):
             n_ent=n_subject_candidates,
             subtoken_len=self.max_seq_length,
         )
+        if self.dataset_id is not None:
+            item["dataset_id"] = self.dataset_id
+        return item
 
     # ------------------------------------------------------------------
     # DataLoader construction
@@ -904,6 +916,8 @@ class RelationDataset(DocumentDataset):
         batch_by_size: bool = False,
         n_workers: int = 0,
         pin_memory: bool = True,
+        persistent_workers: bool = False,
+        seed: int = 0,
     ) -> DataLoader:
         """Build and return a DataLoader over this dataset.
 
@@ -914,6 +928,7 @@ class RelationDataset(DocumentDataset):
                 minimise padding (recommended for training efficiency).
             n_workers: Number of DataLoader worker processes.
             pin_memory: Pin memory for faster GPU transfer.
+            seed: Base seed for the DataLoader generator (worker seeds).
         """
         if batch_by_size:
             self.buckets = create_size_sorted_batches(self.sizes, batch_size)
@@ -931,6 +946,9 @@ class RelationDataset(DocumentDataset):
             random.seed(worker_seed + worker_id)
             np.random.seed(worker_seed + worker_id)
 
+        generator = torch.Generator()
+        generator.manual_seed(seed)
+
         self.loader = DataLoader(
             dataset=self,
             batch_sampler=sampler_cls(buckets=self.buckets),
@@ -938,6 +956,9 @@ class RelationDataset(DocumentDataset):
             collate_fn=self.collate_fn,
             pin_memory=pin_memory,
             worker_init_fn=_worker_init_fn if n_workers > 0 else None,
+            persistent_workers=persistent_workers and n_workers > 0,
+            prefetch_factor=4 if n_workers > 0 else None,
+            generator=generator,
         )
         return self.loader
 

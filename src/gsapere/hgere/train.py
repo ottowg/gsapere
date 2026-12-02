@@ -22,6 +22,7 @@ from transformers import get_linear_schedule_with_warmup
 
 import wandb
 from gsapere.data.data_types import CandidateStats
+from gsapere.data.multi_dataset import MultiRelationDataset
 from gsapere.hgere.evaluate import evaluate
 from gsapere.utils import set_seed
 
@@ -35,6 +36,118 @@ TRAIN_KEYS = [
     "ent_numbers",
 ]
 
+# Keys that are passed to the model but must NOT be moved to a CUDA device
+# (they are plain Python scalars / strings).
+_NON_TENSOR_KEYS = {"dataset_id"}
+
+
+def _evaluate_multi_or_single(
+    model: Any,
+    eval_dataset: Any,
+    args: Any,
+    logger: Any,
+    persist_predictions: bool = False,
+    prefix: str = "",
+) -> dict[str, float]:
+    """Evaluate on a single or multi-dataset eval set.
+
+    When *eval_dataset* is a ``dict[str, RelationDataset]`` or a
+    :class:`~gsapere.data.multi_dataset.MultiRelationDataset`, each dataset is
+    evaluated independently. Prediction files are written to
+    ``<model_dir>/<dataset_name>/`` so results stay separated by dataset.
+
+    Returns per-dataset metrics under ``{name}/{metric}`` keys plus a
+    micro-averaged ``re+_f1`` (and ``re+_precision``, ``re+_recall``) computed
+    from summed TP/FP/FN counts across all datasets.
+    """
+    import copy
+
+    # Normalise: both dict and MultiRelationDataset expose a datasets dict
+    if isinstance(eval_dataset, MultiRelationDataset):
+        datasets_dict = eval_dataset.datasets
+    elif isinstance(eval_dataset, dict):
+        datasets_dict = eval_dataset
+    else:
+        datasets_dict = None
+
+    if datasets_dict is not None:
+        per_dataset: dict[str, dict[str, float]] = {}
+        for name, ds in datasets_dict.items():
+            # Write each dataset's predictions to <model_dir>/<dataset_name>/
+            ds_args = copy.copy(args)
+            ds_args.output_dir = str(Path(args.model_dir) / name)
+            per_dataset[name] = evaluate(
+                model,
+                ds,
+                ds_args,
+                logger,
+                prefix=prefix,
+                persist_predictions=persist_predictions,
+            )
+        merged: dict[str, float] = {}
+        for name, results in per_dataset.items():
+            for k, v in results.items():
+                merged[f"{name}/{k}"] = v
+        # Micro re+_f1 across all datasets from summed TP/FP/FN counts.
+        total_tp = sum(r["re+_tp"] for r in per_dataset.values())
+        total_fp = sum(r["re+_fp"] for r in per_dataset.values())
+        total_fn = sum(r["re+_fn"] for r in per_dataset.values())
+        micro_p = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
+        micro_r = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
+        merged["re+_f1"] = (
+            2 * micro_p * micro_r / (micro_p + micro_r)
+            if (micro_p + micro_r) > 0
+            else 0.0
+        )
+        merged["re+_precision"] = micro_p
+        merged["re+_recall"] = micro_r
+        return merged
+    return evaluate(
+        model,
+        eval_dataset,
+        args,
+        logger,
+        prefix=prefix,
+        persist_predictions=persist_predictions,
+    )
+
+
+def _build_split_metrics(prefix: str, results: dict[str, float]) -> dict[str, float]:
+    """Build an ordered W&B metrics dict for one evaluation split.
+
+    Ordering:
+      1. ner_f1 for each dataset (per-dataset keys, then aggregate if present)
+      2. re_f1 — same
+      3. re+_f1 — same
+      4. Precision+recall pairs: (ner_p, ner_r), (re_p, re_r), (re+_p, re+_r),
+         same per-dataset then aggregate pattern within each pair
+    """
+    ds_names = sorted({k.rsplit("/", 1)[0] for k in results if "/" in k})
+    out: dict[str, float] = {}
+
+    for f1_key in ("ner_f1", "re_f1", "re+_f1"):
+        for ds in ds_names:
+            k = f"{ds}/{f1_key}"
+            if k in results:
+                out[f"{prefix}/{k}"] = results[k]
+        if f1_key in results:
+            out[f"{prefix}/{f1_key}"] = results[f1_key]
+
+    for p_key, r_key in (
+        ("ner_precision", "ner_recall"),
+        ("re_precision", "re_recall"),
+        ("re+_precision", "re+_recall"),
+    ):
+        for pr_key in (p_key, r_key):
+            for ds in ds_names:
+                k = f"{ds}/{pr_key}"
+                if k in results:
+                    out[f"{prefix}/{k}"] = results[k]
+            if pr_key in results:
+                out[f"{prefix}/{pr_key}"] = results[pr_key]
+
+    return out
+
 
 def log_candidate_stats_to_wandb(split: str, stats: CandidateStats) -> None:
     """Log pruner candidate quality stats for one split to W&B.
@@ -43,18 +156,23 @@ def log_candidate_stats_to_wandb(split: str, stats: CandidateStats) -> None:
     """
     if wandb.run is None:
         return
-    wandb.log(
-        {
-            f"data/{split}/n_gold": stats.n_gold,
-            f"data/{split}/n_candidates": stats.n_candidates,
-            f"data/{split}/n_tp": stats.n_tp,
-            f"data/{split}/n_fp": stats.n_fp,
-            f"data/{split}/n_fn": stats.n_fn,
-            f"data/{split}/recall": stats.recall,
-            f"data/{split}/precision": stats.precision,
-        },
-        step=0,
-    )
+    if type(stats) is not dict:
+        stats = {"": stats}
+    for ds, ds_stats in stats.items():
+        if ds:
+            ds = f"/{ds}"
+        wandb.log(
+            {
+                f"data{ds}/{split}/n_gold": ds_stats.n_gold,
+                f"data{ds}/{split}/n_candidates": ds_stats.n_candidates,
+                f"data{ds}/{split}/n_tp": ds_stats.n_tp,
+                f"data{ds}/{split}/n_fp": ds_stats.n_fp,
+                f"data{ds}/{split}/n_fn": ds_stats.n_fn,
+                f"data{ds}/{split}/recall": ds_stats.recall,
+                f"data{ds}/{split}/precision": ds_stats.precision,
+            },
+            step=0,
+        )
 
 
 def train(
@@ -71,10 +189,19 @@ def train(
         wandb_params = dict(project=args.project_name, config=vars(args))
         if args.run_name is not None:
             wandb_params["name"] = args.run_name
+        if args.wandb_entity is not None:
+            wandb_params["entity"] = args.wandb_entity
+        if args.wandb_group is not None:
+            wandb_params["group"] = args.wandb_group
         wandb.init(**wandb_params)
         log_wandb = True
-        log_candidate_stats_to_wandb("train", train_dataset.candidate_stats)
-        log_candidate_stats_to_wandb("dev", eval_dataset.candidate_stats)
+        if isinstance(eval_dataset, dict):
+            for ds_name, ds in eval_dataset.items():
+                log_candidate_stats_to_wandb(f"dev/{ds_name}", ds.candidate_stats)
+        else:
+            log_candidate_stats_to_wandb("dev", eval_dataset.candidate_stats)
+        if hasattr(train_dataset, "candidate_stats"):
+            log_candidate_stats_to_wandb("train", train_dataset.candidate_stats)
         # ner_prediction_dir_name = Path(args.ner_prediction_dir).name
         # output_dir_name = Path(args.model_dir).name
         # tb_writer = SummaryWriter(
@@ -165,9 +292,14 @@ def train(
 
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", "Detected call of `lr_scheduler.step\\(\\)`")
+        num_warmup_steps = (
+            args.warmup_steps
+            if args.warmup_steps != -1
+            else int(args.warmup_ratio * t_total)
+        )
         scheduler = get_linear_schedule_with_warmup(
             optimizer,
-            num_warmup_steps=int(args.warmup_ratio * t_total),
+            num_warmup_steps=num_warmup_steps,
             num_training_steps=t_total,
         )
 
@@ -253,7 +385,8 @@ def train(
 
             for k, v in batch.items():
                 if k in input_keys:
-                    v = v.to(args.device)
+                    inputs[k] = v.to(args.device, non_blocking=True)
+                elif k in _NON_TENSOR_KEYS:
                     inputs[k] = v
             # Compute loss weighting alpha (RE share): static or dynamic sigmoid schedule
             if args.train_time_loss_weighting:
@@ -289,16 +422,20 @@ def train(
                     re_loss = re_loss / args.gradient_accumulation_steps
                     ner_loss = ner_loss / args.gradient_accumulation_steps
 
-                tr_loss += loss.item()
-                if re_loss > 0:
-                    tr_re_loss += re_loss.item()
-                if ner_loss > 0:
-                    tr_ner_loss += ner_loss.item()
-
-                logging_reloss += re_loss.item()
-                logging_nerloss += ner_loss.item()
-
             scaler.scale(loss).backward()
+
+            # Accumulate loss scalars AFTER queuing backward so the CPU does not
+            # block the forward→backward transition on the GPU.
+            _loss_val = loss.detach().item()
+            _re_loss_val = re_loss.detach().item()
+            _ner_loss_val = ner_loss.detach().item()
+            tr_loss += _loss_val
+            if _re_loss_val > 0:
+                tr_re_loss += _re_loss_val
+            if _ner_loss_val > 0:
+                tr_ner_loss += _ner_loss_val
+            logging_reloss += _re_loss_val
+            logging_nerloss += _ner_loss_val
 
             # t3 = timeit.default_timer()
             # logger.info(f"time for loss backward: {t3-t2}s")
@@ -372,40 +509,28 @@ def train(
         if args.local_rank in [-1, 0]:
             # EVALUATE AFTER EACH EPOCH
             # -------------------------
-            if args.evaluate_during_training and (
-                (epoch_num + 1) % args.eval_epochs == 0
-                or epoch_num + 1 == args.num_train_epochs
+            # Skip if no eval datasets are configured (all datasets opted out of dev).
+            _has_eval_data = not isinstance(eval_dataset, dict) or bool(eval_dataset)
+            if (
+                args.evaluate_during_training
+                and _has_eval_data
+                and (
+                    (epoch_num + 1) % args.eval_epochs == 0
+                    or epoch_num + 1 == args.num_train_epochs
+                )
             ):  # Only evaluate when single GPU otherwise metrics may not average well
-                results = evaluate(model, eval_dataset, args, logger)
+                results = _evaluate_multi_or_single(model, eval_dataset, args, logger)
                 f1_re_plus = results["re+_f1"]
                 if log_wandb:
-                    _EVAL_KEYS = {
-                        "ner_precision",
-                        "ner_recall",
-                        "ner_f1",
-                        "re_precision",
-                        "re_recall",
-                        "re_f1",
-                        "re+_precision",
-                        "re+_recall",
-                        "re+_f1",
-                    }
                     dstep = global_step - logging_loss_steps
                     avg_loss_re = logging_reloss / max(dstep, 1)
                     avg_loss_ner = logging_nerloss / max(dstep, 1)
-                    metrics_to_log = {
-                        f"eval/{k}": v for k, v in results.items() if k in _EVAL_KEYS
-                    }
+                    metrics_to_log = _build_split_metrics("eval", results)
                     metrics_to_log["eval/loss_re"] = avg_loss_re
                     metrics_to_log["eval/loss_ner"] = avg_loss_ner
                     metrics_to_log["eval/loss"] = (
                         alpha * avg_loss_re + (1 - alpha) * avg_loss_ner
                     )
-                    metrics_to_log |= {
-                        f"eval_detail/{k}": v
-                        for k, v in results.items()
-                        if k not in _EVAL_KEYS
-                    }
                     wandb.log(metrics_to_log, step=global_step)
 
                 is_best_result = f1_re_plus > best_f1
@@ -413,12 +538,6 @@ def train(
                     best_f1 = f1_re_plus
                     best_result = results
                     logger.info(f"New Best F1+: {best_f1}")
-                    logger.info(
-                        f"[WEIGHT CHECK before save] rel_cls.weight sum: "
-                        f"{model.rel_cls.weight.data.sum():.6f}  "
-                        f"ner_cls last weight sum: "
-                        f"{list(model.ner_cls.parameters())[-1].data.sum():.6f}"
-                    )
                     # @TODO: also save optimizer, scheduler, scaler and best_f1
                     #        Then further training from a checkpoint is possible
                     _save_model(
