@@ -239,7 +239,9 @@ class TestPipelineProcessTextUnits:
             ),
         ):
             pipeline.process_documents = lambda docs, **kw: docs  # type: ignore[method-assign]
-            spans, rels = pipeline.process_text_units([{"doc_id": "doc1"}])
+            spans, rels = pipeline.process_text_units(
+                [{"doc_id": "doc1"}, {"doc_id": "doc2"}]
+            )
 
         assert spans == [
             {"doc_id": "doc1", "id": 0},
@@ -255,8 +257,13 @@ class TestPipelineProcessTextUnits:
     ) -> None:
         pipeline = self._make_pipeline(minimal_config_yaml)
 
+        # gsaphub keeps a doc even when some of its text units misalign;
+        # the alignment issues are reported separately in ``errors``.
         def fake_plmarker(units: list, nlp: Any) -> tuple[list, list]:
-            return [], [{"doc_id": "doc1", "error": "misaligned"}]
+            return (
+                [{"doc_id": "doc1", "sentences": [["a"]]}],
+                [{"doc_id": "doc1", "error": "misaligned"}],
+            )
 
         with (
             patch(
