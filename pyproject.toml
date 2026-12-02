@@ -63,7 +63,6 @@ dev = [
     "lint>=1.2.1",
     "ruff>=0.15.5",
     "pytest>=8.4.2",
-    "twine>=6.1.0",
     "httpx>=0.27.0",
 ]
 [tool.hatch.build.targets.wheel]
