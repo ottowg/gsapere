@@ -269,6 +269,7 @@ class PrunerRunner:
             device=self._device,
             nocross=getattr(self._model_args, "nocross", False),
             rulebased_pruner_file=self._config.rulebased_pruner_file,
+            remove_overlaps=self._config.remove_overlaps,
         )
 
     def run(

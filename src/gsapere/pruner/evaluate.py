@@ -185,16 +185,36 @@ def run_pruner_inference(
         disable_progress=disable_progress,
     )
 
-    # No overlap filtering here: the pruner is a candidate generator and
-    # overlapping/nested spans are kept for HGERE. The former filter keyed on
-    # gold labels, which degenerates to greedy highest-score-wins when no gold
-    # annotations are available (every span is "NIL") and dropped true
-    # entities that overlapped a higher-scored wrong span.
+    # By default overlapping/nested spans are kept: the pruner is a candidate
+    # generator. With ``remove_overlaps`` a label-agnostic greedy filter is
+    # applied instead (never the gold-label-aware one from
+    # postprocess_predictions, which would leak gold annotations).
+    remove_overlaps = getattr(args, "remove_overlaps", False)
     predict_ners: dict = {}
     for sentence_id, sentence_spans in sentences_predictions.items():
-        predict_ners[sentence_id] = sorted(sentence_spans, key=lambda x: -x[2])
+        spans = sorted(sentence_spans, key=lambda x: -x[2])
+        if remove_overlaps:
+            spans = remove_overlapping_spans(spans)
+        predict_ners[sentence_id] = spans
 
     return predict_ners
+
+
+def remove_overlapping_spans(
+    spans: list[tuple[int, int, float, str]],
+) -> list[tuple[int, int, float, str]]:
+    """Greedy, label-agnostic non-overlap filter.
+
+    Visits spans by descending score and keeps a span only if it does not
+    overlap any already kept span. The label field is deliberately ignored so
+    that gold annotations in the input cannot influence which spans survive.
+    """
+    kept: list[tuple[int, int, float, str]] = []
+    for span in sorted(spans, key=lambda x: -x[2]):
+        start, end = span[0], span[1]
+        if not any(_is_overlapping_span(start, end, s, e) for s, e, *_ in kept):
+            kept.append(span)
+    return kept
 
 
 def evaluate(

@@ -80,6 +80,11 @@ class PrunerConfig(BaseModel):
     # Path to a RuleBasedPruner pattern file (.json) produced by gsapere-fit-rulebased-pruner.
     # When set, spans matching rulebased patterns are removed before the neural pruner runs.
     rulebased_pruner_file: str | None = None
+    # Drop overlapping/nested candidates from the pruner pool: per sentence,
+    # spans are visited by descending score and a span is kept only if it does
+    # not overlap an already kept span. Labels (incl. gold annotations present
+    # in the input) are ignored, so this cannot leak gold information.
+    remove_overlaps: bool = False
     final_pruning: FinalPruningConfig = FinalPruningConfig()
 
 
