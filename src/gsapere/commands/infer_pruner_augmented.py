@@ -259,7 +259,7 @@ def cli():
             shuffle=False,
             batch_by_size=False,
             n_workers=args.n_workers,
-            pin_memory=True,
+            pin_memory=False,
         )
         logger.info("Loaded %d examples from %s", len(dataset), args.input_file)
 

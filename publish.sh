@@ -28,7 +28,7 @@ echo "Building..."
 uv build
 
 echo "Uploading to PyPI..."
-uv run twine upload \
+uv run --extra dev twine upload \
     --username __token__ \
     --password "$API_TOKEN" \
     dist/*

@@ -27,7 +27,7 @@ Supported datasets: **GSAP-ERE**, **SciER**, **SciNLP**, **SciERC**
 
 ## Requirements
 
-- **Python 3.9** (tested; `<3.11` required by some dependencies)
+- **Python 3.10** (`>=3.10,<3.11` required)
 - CUDA 12.8 (adjust `pyproject.toml` for other CUDA versions)
 - A GPU with at least ~24 GB VRAM for default batch sizes (tested on A40 / 40 GB)
 
@@ -196,6 +196,19 @@ train_params:
 
 ### Full pipeline (pruner → HGERE)
 
+**Built-in preset (recommended for downstream use):**
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run gsapere-pipeline \
+    --model gsap-ere \
+    --input docs.jsonl \
+    --output predictions.jsonl
+```
+
+All required models are downloaded automatically from the HuggingFace Hub on first use — no local config or checkpoints needed.
+
+**Custom config:**
+
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run gsapere-pipeline \
     --config configs/inference/gsap-pipeline-best.yaml \
@@ -233,6 +246,107 @@ hgere:
   pre_filter_params:
     method: threshold
     value: 0.0125
+```
+
+### Python API
+
+Load the pipeline once and reuse it across calls — both models stay resident in memory.
+
+```python
+from gsapere.pipeline.pipeline import Pipeline
+
+pipeline = Pipeline.from_preset("gsap-ere")   # or Pipeline.from_yaml("config.yaml")
+
+result = pipeline.process_document(doc)        # single PLMarker-formatted doc
+results = pipeline.process_documents(docs)     # batch of PLMarker-formatted docs
+```
+
+#### `process_text_units` — gsap annotation format in, gsap annotation format out
+
+If your data is in gsaphub's flat **text unit** format (as produced by inception exports)
+rather than pre-tokenized PLMarker documents, use `process_text_units` instead. It handles
+tokenization and the format conversion in both directions:
+
+```python
+from gsapere.pipeline.pipeline import Pipeline
+
+pipeline = Pipeline.from_preset("gsap-ere")
+
+text_units = [
+    {
+        "doc_id": "doc1",
+        "text": "We train BERT on the SQuAD dataset.",
+        "begin": 0,
+        "url_inception": None,
+        "annotations": [],
+        "relations": [],
+    },
+    # ... more text units, possibly spanning multiple doc_ids
+]
+
+spans, rels = pipeline.process_text_units(text_units)
+```
+
+Each text unit needs `doc_id`, `text`, `begin`, `url_inception`, `annotations`, and `relations`
+(the latter two are ignored for inference — only relevant when using gold-standard text units).
+
+What happens internally:
+
+1. `text_units` are tokenized with `pipeline.nlp` (a blank spaCy English pipeline) and converted
+   to PLMarker documents via `gsaphub.load.text_units.plmarker`.
+2. The resulting documents run through `process_documents` (pruner → HGERE).
+3. Predictions are converted back to gsap's annotation format via
+   `gsaphub.extract.annotations.plmarker_doc`.
+
+The return value is a flat `(spans, rels)` tuple — **not** grouped per document — since every
+span and relation already carries its own `doc_id`:
+
+```python
+spans  # [{"doc_id": "doc1", "id": 0, "label": "Method", "text": "BERT", ...}, ...]
+rels   # [{"doc_id": "doc1", "subject_id": 0, "object_id": 3, "relation_label": "used-for", ...}, ...]
+```
+
+`plmarker_doc` is called once per document, so `id` (on spans) and `subject_id`/`object_id`
+(on rels) are only unique **within a `doc_id`** — they restart at 0 for every document. To
+resolve a relation's subject/object span in the flattened output, key on `(doc_id, id)`, not
+`id` alone.
+
+Pass `annotator="my-model"` to `process_text_units` to override the default `"gsap-ere"` tag
+attached to predicted spans/relations. If any text unit fails tokenization alignment, a warning
+is logged and processing continues with the remaining documents.
+
+---
+
+## Docker API
+
+The pipeline can be served as a REST API. Build and run with Docker (requires `--gpus all`):
+
+```bash
+docker build -t gsapere-api .
+
+docker run --gpus all \
+    -v /path/to/models:/app/models \
+    -v /path/to/config.yaml:/app/config.yaml \
+    -e PIPELINE_CONFIG=/app/config.yaml \
+    -p 8000:8000 \
+    gsapere-api
+```
+
+Models and the pipeline config are mounted at runtime — the image itself contains only the code.
+
+**Endpoints:**
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Liveness check |
+| `POST` | `/predict` | Run the pipeline on a batch of documents |
+
+**Example request:**
+
+```bash
+curl -X POST http://localhost:8000/predict \
+    -H "Content-Type: application/json" \
+    -d '{"documents": [{"doc_key": "doc1", "sentences": [["We", "train", "BERT", "."]]}]}'
 ```
 
 ---
