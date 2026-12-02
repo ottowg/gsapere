@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gsapere"
-version = "0.2.5"
+version = "0.3.0"
 description = "Entity and Relation Extraction on scientific text using HGERE with a span-pruning stage."
 readme = "README.md"
 requires-python = ">=3.10,<3.11"
