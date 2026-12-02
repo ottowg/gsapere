@@ -121,9 +121,10 @@ def run_pruner_inference(
     """Run pruner inference and return the span candidate pool per sentence.
 
     This is a lean version of evaluate() without metric computation.
-    Returns a dict mapping (line_idx, sent_idx) to a list of non-overlapping
-    candidate spans: [(start, end, prob, gold_label), ...], sorted by descending
-    probability (top-K decoder already applied).
+    Returns a dict mapping (line_idx, sent_idx) to a list of candidate spans
+    (possibly overlapping/nested): [(start, end, prob, gold_label), ...],
+    sorted by descending probability (top-K decoder already applied). This is
+    the same pool that ``evaluate()`` writes to ``ent_pred_*_overlap.json``.
 
     Args:
         args: Namespace with pruner inference params (device, model_type,
@@ -184,19 +185,16 @@ def run_pruner_inference(
         disable_progress=disable_progress,
     )
 
-    # Apply non-overlapping filter (same as postprocess_predictions but without metrics)
-    predict_ners: dict = defaultdict(list)
+    # No overlap filtering here: the pruner is a candidate generator and
+    # overlapping/nested spans are kept for HGERE. The former filter keyed on
+    # gold labels, which degenerates to greedy highest-score-wins when no gold
+    # annotations are available (every span is "NIL") and dropped true
+    # entities that overlapped a higher-scored wrong span.
+    predict_ners: dict = {}
     for sentence_id, sentence_spans in sentences_predictions.items():
-        sentence_spans.sort(key=lambda x: -x[2])
-        non_overlapping: list = []
-        for start, end, prob, label_gold in sentence_spans:
-            if not _overlapping_span_exist(
-                start, end, label_gold, non_overlapping, force_same_label=True
-            ):
-                non_overlapping.append((start, end, prob, label_gold))
-                predict_ners[sentence_id].append((start, end, prob, label_gold))
+        predict_ners[sentence_id] = sorted(sentence_spans, key=lambda x: -x[2])
 
-    return dict(predict_ners)
+    return predict_ners
 
 
 def evaluate(
