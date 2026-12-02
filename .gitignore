@@ -183,3 +183,6 @@ cython_debug/
 # PyPI token
 .pypi
 
+
+# Claude Code project instructions (local only)
+CLAUDE.md
